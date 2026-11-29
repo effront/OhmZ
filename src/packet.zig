@@ -3,6 +3,7 @@ const std = @import("std");
 pub const ETH_P_IP: u16 = 0x0800;
 pub const IPPROTO_ICMP: u8 = 1;
 pub const IPPROTO_TCP: u8 = 6;
+pub const IPPROTO_SCTP: u8 = 132;
 
 pub const Ipv4Header = extern struct {
     ver_ihl: u8 = 0x45,

@@ -15,6 +15,7 @@ const banner_mod = @import("banner.zig");
 const os_mod = @import("os.zig");
 const traceroute_mod = @import("traceroute.zig");
 const scripts_mod = @import("scripts.zig");
+const sctp_mod = @import("sctp.zig");
 
 const VERSION = "0.7.2";
 
@@ -134,6 +135,9 @@ pub fn main() !void {
     var rx_engine: ?rx_mod.RxEngine = null;
     defer if (rx_engine) |*re| re.deinit();
 
+    var sctp_rx_engine: ?sctp_mod.SctpRxEngine = null;
+    defer if (sctp_rx_engine) |*sre| sre.deinit();
+
     if (config.scan_type == .connect) {
         connect_engine = connect_mod.ConnectEngine.init(
             allocator,
@@ -147,6 +151,52 @@ pub fn main() !void {
         );
 
         connect_engine.?.run();
+        bar.join();
+    } else if (config.scan_type == .sctp_init or config.scan_type == .sctp_cookie_echo) {
+        var sctp_tx = sctp_mod.SctpTxEngine.init(
+            &syn_cookie,
+            &target_space,
+            &scan_stats,
+            src_ip,
+            src_port,
+            rate,
+            seed_bytes,
+            config.shard_id,
+            config.shard_total,
+            0,
+            config.scan_type,
+        ) catch |err| {
+            try stderr.print("error: could not open raw socket - {any}\nHint: run with sudo or set CAP_NET_RAW\n", .{err});
+            scan_stats.markDone();
+            bar.join();
+            std.process.exit(1);
+        };
+        defer sctp_tx.deinit();
+
+        const sctp_drain = computeDrain(target_space.total_targets, rate);
+
+        sctp_rx_engine = sctp_mod.SctpRxEngine.init(
+            allocator,
+            &syn_cookie,
+            &scan_stats,
+            src_port,
+            config.scan_type,
+            sctp_drain,
+        ) catch |err| {
+            try stderr.print("error: could not open capture socket - {any}\n", .{err});
+            scan_stats.markDone();
+            bar.join();
+            std.process.exit(1);
+        };
+
+        const stx_handle = try std.Thread.spawn(.{}, sctpTxThreadFn, .{&sctp_tx});
+        const srx_handle = try std.Thread.spawn(.{}, sctpRxThreadFn, .{&sctp_rx_engine.?});
+
+        stx_handle.join();
+        std.time.sleep(sctp_drain * std.time.ns_per_s);
+        scan_stats.markDone();
+
+        srx_handle.join();
         bar.join();
     } else {
         var tx_engine = tx_mod.TxEngine.init(
@@ -200,6 +250,8 @@ pub fn main() !void {
         ce.results.open_list.items
     else if (rx_engine) |*re|
         re.results.open_list.items
+    else if (sctp_rx_engine) |*sre|
+        sre.results.open_list.items
     else
         @as([]rx_mod.OpenPort, &.{});
 
@@ -309,6 +361,8 @@ pub fn main() !void {
         }
     }
 
+    const proto_str = sctp_mod.protocolName(config.scan_type);
+
     // Console output
     if (open_ports.len > 0) {
         const multi_host = blk: {
@@ -340,8 +394,8 @@ pub fn main() !void {
             }
 
             for (open_ports, 0..) |r, i| {
-                var pbuf: [12]u8 = undefined;
-                const pstr = std.fmt.bufPrint(&pbuf, "{d}/tcp", .{r.port}) catch "?/tcp";
+                var pbuf: [16]u8 = undefined;
+                const pstr = std.fmt.bufPrint(&pbuf, "{d}/{s}", .{ r.port, proto_str }) catch "?";
                 var svc_buf: [40]u8 = undefined;
                 const svc = if (has_versions) blk: {
                     const detected = banners.?[i].name();
@@ -396,8 +450,8 @@ pub fn main() !void {
             for (open_ports, 0..) |r, i| {
                 var hbuf: [16]u8 = undefined;
                 const hstr = target_mod.formatIp(&hbuf, r.ip);
-                var pbuf: [12]u8 = undefined;
-                const pstr = std.fmt.bufPrint(&pbuf, "{d}/tcp", .{r.port}) catch "?/tcp";
+                var pbuf: [16]u8 = undefined;
+                const pstr = std.fmt.bufPrint(&pbuf, "{d}/{s}", .{ r.port, proto_str }) catch "?";
                 var svc_buf2: [40]u8 = undefined;
                 const svc = if (has_versions) blk: {
                     const detected = banners.?[i].name();
@@ -470,7 +524,7 @@ pub fn main() !void {
     }
 
     // File output writers
-    writeOutputFiles(&config, open_ports, banners, script_results, os_results, trace_results, unique_ips_buf[0..unique_ip_count]);
+    writeOutputFiles(&config, open_ports, banners, script_results, os_results, trace_results, unique_ips_buf[0..unique_ip_count], proto_str);
 
     const avg_pps: f64 = if (snap.elapsed_secs > 0.001)
         @as(f64, @floatFromInt(snap.sent)) / snap.elapsed_secs
@@ -500,11 +554,12 @@ fn writeOutputFiles(
     os_results: ?[]os_mod.OsInfo,
     trace_results: ?[]traceroute_mod.TraceResult,
     unique_ips: []const u32,
+    proto: []const u8,
 ) void {
     const ts = std.time.timestamp();
 
     for (config.outputs.items) |out| {
-        writeOneOutput(out.format, out.path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts);
+        writeOneOutput(out.format, out.path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts, proto);
     }
 
     if (config.output_all_prefix) |prefix| {
@@ -518,10 +573,10 @@ fn writeOutputFiles(
         const g_path = std.fmt.bufPrint(&g_buf, "{s}.gnmap", .{prefix}) catch return;
         const j_path = std.fmt.bufPrint(&j_buf, "{s}.json", .{prefix}) catch return;
 
-        writeOneOutput(.normal, n_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts);
-        writeOneOutput(.xml, x_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts);
-        writeOneOutput(.grepable, g_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts);
-        writeOneOutput(.json, j_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts);
+        writeOneOutput(.normal, n_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts, proto);
+        writeOneOutput(.xml, x_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts, proto);
+        writeOneOutput(.grepable, g_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts, proto);
+        writeOneOutput(.json, j_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts, proto);
     }
 }
 
@@ -535,19 +590,20 @@ fn writeOneOutput(
     trace_results: ?[]traceroute_mod.TraceResult,
     unique_ips: []const u32,
     ts: i64,
+    proto: []const u8,
 ) void {
     switch (format) {
         .json => {
             var w = output_mod.JsonWriter.init(path) catch return;
             for (open_ports, 0..) |r, i| {
-                w.writeRecord(makeRecord(r, banners, script_results, i, ts));
+                w.writeRecord(makeRecord(r, banners, script_results, i, ts, proto));
             }
             w.finish();
         },
         .xml => {
             var w = output_mod.XmlWriter.init(path) catch return;
             for (open_ports, 0..) |r, i| {
-                w.writeRecord(makeRecord(r, banners, script_results, i, ts));
+                w.writeRecord(makeRecord(r, banners, script_results, i, ts, proto));
             }
             writeOsTraceXml(&w, os_results, trace_results, unique_ips);
             w.finish();
@@ -555,7 +611,7 @@ fn writeOneOutput(
         .grepable => {
             var w = output_mod.GrepWriter.init(path) catch return;
             for (open_ports, 0..) |r, i| {
-                w.writeRecord(makeRecord(r, banners, script_results, i, ts));
+                w.writeRecord(makeRecord(r, banners, script_results, i, ts, proto));
             }
             w.finish();
         },
@@ -567,7 +623,7 @@ fn writeOneOutput(
                     w.writeHostHeader(r.ip);
                     last_ip = r.ip;
                 }
-                w.writeRecord(makeRecord(r, banners, script_results, i, ts));
+                w.writeRecord(makeRecord(r, banners, script_results, i, ts, proto));
             }
             writeOsTraceNormal(&w, os_results, trace_results, unique_ips);
             w.finish();
@@ -575,14 +631,14 @@ fn writeOneOutput(
         .ndjson, .binary => {
             var w = output_mod.NdjsonWriter.init(path) catch return;
             for (open_ports, 0..) |r, i| {
-                w.writeRecord(makeRecord(r, banners, script_results, i, ts));
+                w.writeRecord(makeRecord(r, banners, script_results, i, ts, proto));
             }
             w.finish();
         },
     }
 }
 
-fn makeRecord(r: rx_mod.OpenPort, banners: ?[]banner_mod.ServiceInfo, script_results: ?[]scripts_mod.HostScripts, i: usize, ts: i64) output_mod.ScanRecord {
+fn makeRecord(r: rx_mod.OpenPort, banners: ?[]banner_mod.ServiceInfo, script_results: ?[]scripts_mod.HostScripts, i: usize, ts: i64, proto: []const u8) output_mod.ScanRecord {
     var scripts_str_buf: [512]u8 = undefined;
     var scripts_str: ?[]const u8 = null;
     if (script_results) |sr| {
@@ -614,7 +670,7 @@ fn makeRecord(r: rx_mod.OpenPort, banners: ?[]banner_mod.ServiceInfo, script_res
     return .{
         .ip = r.ip,
         .port = r.port,
-        .protocol = "tcp",
+        .protocol = proto,
         .status = "open",
         .service = if (banners) |b| blk: {
             const n = b[i].name();
@@ -648,6 +704,14 @@ fn rxThreadFn(engine: *rx_mod.RxEngine) void {
     engine.run();
 }
 
+fn sctpTxThreadFn(engine: *sctp_mod.SctpTxEngine) void {
+    engine.run();
+}
+
+fn sctpRxThreadFn(engine: *sctp_mod.SctpRxEngine) void {
+    engine.run();
+}
+
 fn scanTypeName(st: cli.ScanType) []const u8 {
     return switch (st) {
         .syn => "TCP SYN (-sS)",
@@ -658,6 +722,8 @@ fn scanTypeName(st: cli.ScanType) []const u8 {
         .ack => "TCP ACK (-sA)",
         .window => "TCP Window (-sW)",
         .udp => "UDP (-sU)",
+        .sctp_init => "SCTP INIT (-sY)",
+        .sctp_cookie_echo => "SCTP COOKIE-ECHO (-sZ)",
     };
 }
 
