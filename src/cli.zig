@@ -78,6 +78,16 @@ pub const ScanConfig = struct {
     verbosity: u8 = 0,
     ipv6: bool = false,
 
+    source_port: ?u16 = null,
+    ttl: ?u8 = null,
+    bad_checksum: bool = false,
+    scan_delay_ms: ?u32 = null,
+    decoys: std.ArrayList(u32),
+    decoy_me_index: ?usize = null,
+    data_length: ?u16 = null,
+    fragment: bool = false,
+    mtu: ?u16 = null,
+
     pub fn effectiveRate(self: *const ScanConfig) u64 {
         return self.rate orelse self.timing.defaultRate();
     }
@@ -99,6 +109,7 @@ pub const ScanConfig = struct {
         self.excludes.deinit();
         self.ports.deinit();
         self.outputs.deinit();
+        self.decoys.deinit();
     }
 };
 
@@ -107,6 +118,8 @@ pub const ParseError = error{
     InvalidPort,
     InvalidShard,
     InvalidTimingTemplate,
+    InvalidDecoy,
+    InvalidMtu,
     UnknownFlag,
     MissingArgValue,
 };
@@ -117,6 +130,7 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
         .excludes = std.ArrayList([]const u8).init(allocator),
         .ports = std.ArrayList(PortRange).init(allocator),
         .outputs = std.ArrayList(OutputSpec).init(allocator),
+        .decoys = std.ArrayList(u32).init(allocator),
     };
     errdefer config.deinit();
 
@@ -222,6 +236,31 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
             try config.outputs.append(.{ .format = .binary, .path = val });
         } else if (std.mem.eql(u8, arg, "-oA")) {
             config.output_all_prefix = args.next() orelse return ParseError.MissingArgValue;
+        } else if (std.mem.eql(u8, arg, "-g") or std.mem.eql(u8, arg, "--source-port")) {
+            const val = args.next() orelse return ParseError.MissingArgValue;
+            config.source_port = std.fmt.parseInt(u16, val, 10) catch return ParseError.InvalidPort;
+        } else if (std.mem.eql(u8, arg, "--ttl")) {
+            const val = args.next() orelse return ParseError.MissingArgValue;
+            config.ttl = std.fmt.parseInt(u8, val, 10) catch return ParseError.InvalidPort;
+        } else if (std.mem.eql(u8, arg, "--badsum")) {
+            config.bad_checksum = true;
+        } else if (std.mem.eql(u8, arg, "--scan-delay")) {
+            const val = args.next() orelse return ParseError.MissingArgValue;
+            config.scan_delay_ms = std.fmt.parseInt(u32, val, 10) catch return ParseError.InvalidPort;
+        } else if (std.mem.eql(u8, arg, "-D")) {
+            const val = args.next() orelse return ParseError.MissingArgValue;
+            try parseDecoys(&config, val);
+        } else if (std.mem.eql(u8, arg, "--data-length")) {
+            const val = args.next() orelse return ParseError.MissingArgValue;
+            config.data_length = std.fmt.parseInt(u16, val, 10) catch return ParseError.InvalidPort;
+        } else if (std.mem.eql(u8, arg, "-f")) {
+            config.fragment = true;
+        } else if (std.mem.eql(u8, arg, "--mtu")) {
+            const val = args.next() orelse return ParseError.MissingArgValue;
+            const mtu_val = std.fmt.parseInt(u16, val, 10) catch return ParseError.InvalidMtu;
+            if (mtu_val < 8 or mtu_val % 8 != 0) return ParseError.InvalidMtu;
+            config.mtu = mtu_val;
+            config.fragment = true;
         } else if (arg[0] == '-') {
             return ParseError.UnknownFlag;
         } else {
@@ -247,6 +286,19 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
     }
 
     return config;
+}
+
+fn parseDecoys(config: *ScanConfig, spec: []const u8) (ParseError || std.mem.Allocator.Error)!void {
+    const target_mod = @import("target.zig");
+    var it = std.mem.splitScalar(u8, spec, ',');
+    while (it.next()) |token| {
+        if (std.mem.eql(u8, token, "ME")) {
+            config.decoy_me_index = config.decoys.items.len;
+        } else {
+            const ip = target_mod.parseIpv4(token) catch return ParseError.InvalidDecoy;
+            try config.decoys.append(ip);
+        }
+    }
 }
 
 fn parsePorts(ports: *std.ArrayList(PortRange), spec: []const u8) ParseError!void {
@@ -301,6 +353,16 @@ pub fn printUsage(writer: anytype) void {
         \\  -O              OS fingerprinting
         \\  --traceroute    Trace hop path to target
         \\  -A              Aggressive (-sV -sC -O --traceroute)
+        \\
+        \\EVASION:
+        \\  -g/--source-port <port>  Spoof source port
+        \\  --ttl <value>            Set IP time-to-live
+        \\  --badsum                 Send packets with bad TCP checksum
+        \\  --scan-delay <ms>        Delay between probes (milliseconds)
+        \\  -D <d1,d2,ME,...>        Decoy scan (ME = real IP position)
+        \\  --data-length <bytes>    Pad packets with random data
+        \\  -f                       Fragment packets (8-byte MTU)
+        \\  --mtu <bytes>            Fragment with custom MTU (multiple of 8)
         \\
         \\OPTIONS:
         \\  -Pn             Skip host discovery

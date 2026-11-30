@@ -35,6 +35,8 @@ pub fn main() !void {
             error.InvalidPort => stderr.writeAll("error: invalid port specification\n\n") catch {},
             error.InvalidShard => stderr.writeAll("error: invalid --shard (use N/M, e.g. 1/4)\n\n") catch {},
             error.InvalidTimingTemplate => stderr.writeAll("error: invalid timing template (use -T0 to -T5)\n\n") catch {},
+            error.InvalidDecoy => stderr.writeAll("error: invalid decoy IP address\n\n") catch {},
+            error.InvalidMtu => stderr.writeAll("error: invalid MTU (must be multiple of 8, min 8)\n\n") catch {},
             error.UnknownFlag => stderr.writeAll("error: unknown flag\n\n") catch {},
             error.MissingArgValue => stderr.writeAll("error: flag requires a value\n\n") catch {},
             else => stderr.writeAll("error: failed to parse arguments\n\n") catch {},
@@ -121,7 +123,7 @@ pub fn main() !void {
     }
     try stderr.writeAll("\n");
 
-    const src_port: u16 = 40000 + @as(u16, @truncate(@as(u64, @bitCast(std.time.milliTimestamp())) % 20000));
+    const src_port: u16 = config.source_port orelse (40000 + @as(u16, @truncate(@as(u64, @bitCast(std.time.milliTimestamp())) % 20000)));
     const syn_cookie = cookie_mod.SynCookie.init();
 
     var scan_stats = stats_mod.ScanStats.init(target_space.total_targets);
@@ -259,6 +261,7 @@ pub fn main() !void {
             config.shard_total,
             0,
             config.scan_type,
+            &config,
         ) catch |err| {
             try stderr.print("error: could not open raw socket - {any}\nHint: run with sudo or set CAP_NET_RAW\n", .{err});
             scan_stats.markDone();

@@ -80,23 +80,29 @@ pub const PACKET_SIZE = @sizeOf(Ipv4Header) + @sizeOf(TcpHeader);
 
 pub const SynTemplate = TcpTemplate;
 
+pub const MAX_DATA_LENGTH = 1400;
+
 pub const TcpTemplate = struct {
-    buf: [PACKET_SIZE]u8,
+    buf: [PACKET_SIZE + MAX_DATA_LENGTH]u8,
+    total_len: u16,
+    bad_checksum: bool,
 
     pub fn init(src_ip: u32, src_port: u16) TcpTemplate {
-        return initWithFlags(src_ip, src_port, TcpFlags.SYN);
+        return initWithFlags(src_ip, src_port, TcpFlags.SYN, null, false, null);
     }
 
-    pub fn initWithFlags(src_ip: u32, src_port: u16, flags: u16) TcpTemplate {
-        var buf: [PACKET_SIZE]u8 = std.mem.zeroes([PACKET_SIZE]u8);
+    pub fn initWithFlags(src_ip: u32, src_port: u16, flags: u16, custom_ttl: ?u8, bad_checksum: bool, data_length: ?u16) TcpTemplate {
+        const pad: u16 = data_length orelse 0;
+        const pkt_len: u16 = PACKET_SIZE + pad;
+        var buf: [PACKET_SIZE + MAX_DATA_LENGTH]u8 = std.mem.zeroes([PACKET_SIZE + MAX_DATA_LENGTH]u8);
 
         var ip: *Ipv4Header = @ptrCast(@alignCast(&buf[0]));
         ip.ver_ihl = 0x45;
         ip.tos = 0;
-        ip.total_len = toNet(u16, PACKET_SIZE);
+        ip.total_len = toNet(u16, pkt_len);
         ip.identification = 0;
         ip.flags_frag = toNet(u16, 0x4000);
-        ip.ttl = 64;
+        ip.ttl = custom_ttl orelse 64;
         ip.protocol = IPPROTO_TCP;
         ip.checksum = 0;
         ip.src_ip = toNet(u32, src_ip);
@@ -112,7 +118,12 @@ pub const TcpTemplate = struct {
         tcp.checksum = 0;
         tcp.urgent = 0;
 
-        return .{ .buf = buf };
+        if (pad > 0) {
+            var rng = std.Random.DefaultPrng.init(@bitCast(std.time.milliTimestamp()));
+            rng.random().bytes(buf[PACKET_SIZE .. PACKET_SIZE + pad]);
+        }
+
+        return .{ .buf = buf, .total_len = pkt_len, .bad_checksum = bad_checksum };
     }
 
     pub fn patch(self: *TcpTemplate, dst_ip: u32, dst_port: u16, seq: u32) void {
@@ -121,11 +132,16 @@ pub const TcpTemplate = struct {
         ip.checksum = 0;
         ip.checksum = ipChecksum(std.mem.asBytes(ip));
 
+        const tcp_len = self.total_len - @sizeOf(Ipv4Header);
         var tcp: *TcpHeader = @ptrCast(@alignCast(&self.buf[@sizeOf(Ipv4Header)]));
         tcp.dst_port = toNet(u16, dst_port);
         tcp.seq_num = toNet(u32, seq);
         tcp.checksum = 0;
-        tcp.checksum = tcpChecksum(ip, std.mem.asBytes(tcp));
+        tcp.checksum = tcpChecksum(ip, self.buf[@sizeOf(Ipv4Header) .. @sizeOf(Ipv4Header) + tcp_len]);
+
+        if (self.bad_checksum) {
+            tcp.checksum ^= 0xFFFF;
+        }
     }
 
     pub fn flagsForScanType(scan_type: @import("cli.zig").ScanType) u16 {
