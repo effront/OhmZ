@@ -10,6 +10,8 @@ pub const ScanType = enum {
     window,
     udp,
     protocol_scan,
+    sctp_init,
+    sctp_cookie_echo,
 };
 
 pub const TimingTemplate = enum(u3) {
@@ -140,6 +142,10 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
             config.scan_type = .window;
         } else if (std.mem.eql(u8, arg, "-sO")) {
             config.scan_type = .protocol_scan;
+        } else if (std.mem.eql(u8, arg, "-sY")) {
+            config.scan_type = .sctp_init;
+        } else if (std.mem.eql(u8, arg, "-sZ")) {
+            config.scan_type = .sctp_cookie_echo;
         } else if (std.mem.eql(u8, arg, "-sV")) {
             config.banner_grab = true;
         } else if (std.mem.eql(u8, arg, "-sC")) {
@@ -269,6 +275,8 @@ pub fn printUsage(writer: anytype) void {
         \\  -sO             IP Protocol scan
         \\  -sF/-sX/-sN     FIN / XMAS / NULL
         \\  -sA/-sW         ACK / Window
+        \\  -sY             SCTP INIT
+        \\  -sZ             SCTP COOKIE-ECHO
         \\
         \\PORTS:
         \\  -p <range>      Ports (e.g. -p 22,80,443 or -p 1-65535)

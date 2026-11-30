@@ -38,6 +38,7 @@ pub fn build(b: *std.Build) void {
         "src/scripts.zig",
         "src/plugins/common.zig",
         "src/proto_scan.zig",
+        "src/sctp.zig",
     };
 
     for (test_modules) |mod| {
