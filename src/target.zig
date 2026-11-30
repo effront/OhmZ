@@ -30,7 +30,7 @@ pub const TargetSpace = struct {
         };
     }
 
-    fn ipAtIndex(self: *const TargetSpace, idx: u64) u32 {
+    pub fn ipAtIndex(self: *const TargetSpace, idx: u64) u32 {
         var remaining = idx;
         for (self.ip_ranges.items) |range| {
             const count = range.count();

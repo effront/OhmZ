@@ -9,6 +9,7 @@ pub const ScanType = enum {
     ack,
     window,
     udp,
+    protocol_scan,
 };
 
 pub const TimingTemplate = enum(u3) {
@@ -137,6 +138,8 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
             config.scan_type = .ack;
         } else if (std.mem.eql(u8, arg, "-sW")) {
             config.scan_type = .window;
+        } else if (std.mem.eql(u8, arg, "-sO")) {
+            config.scan_type = .protocol_scan;
         } else if (std.mem.eql(u8, arg, "-sV")) {
             config.banner_grab = true;
         } else if (std.mem.eql(u8, arg, "-sC")) {
@@ -224,8 +227,17 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
         return ParseError.MissingTarget;
     }
 
-    if (config.ports.items.len == 0 and config.top_ports == null) {
-        config.top_ports = 1000;
+    if (config.scan_type == .protocol_scan) {
+        if (config.ports.items.len == 0 and config.top_ports == null) {
+            const common = [_]u16{ 1, 2, 6, 17, 41, 47, 50, 51, 58, 89, 103, 108, 132 };
+            for (common) |p| {
+                config.ports.append(.{ .start = p, .end = p }) catch return error.OutOfMemory;
+            }
+        }
+    } else {
+        if (config.ports.items.len == 0 and config.top_ports == null) {
+            config.top_ports = 1000;
+        }
     }
 
     return config;
@@ -237,11 +249,10 @@ fn parsePorts(ports: *std.ArrayList(PortRange), spec: []const u8) ParseError!voi
         if (std.mem.indexOfScalar(u8, token, '-')) |dash| {
             const start = std.fmt.parseInt(u16, token[0..dash], 10) catch return ParseError.InvalidPort;
             const end = std.fmt.parseInt(u16, token[dash + 1 ..], 10) catch return ParseError.InvalidPort;
-            if (start == 0 or end == 0 or start > end) return ParseError.InvalidPort;
+            if (start > end) return ParseError.InvalidPort;
             ports.append(.{ .start = start, .end = end }) catch return ParseError.InvalidPort;
         } else {
             const port = std.fmt.parseInt(u16, token, 10) catch return ParseError.InvalidPort;
-            if (port == 0) return ParseError.InvalidPort;
             ports.append(.{ .start = port, .end = port }) catch return ParseError.InvalidPort;
         }
     }
@@ -255,11 +266,13 @@ pub fn printUsage(writer: anytype) void {
         \\  -sS             TCP SYN (default)
         \\  -sT             TCP Connect
         \\  -sU             UDP
+        \\  -sO             IP Protocol scan
         \\  -sF/-sX/-sN     FIN / XMAS / NULL
         \\  -sA/-sW         ACK / Window
         \\
         \\PORTS:
         \\  -p <range>      Ports (e.g. -p 22,80,443 or -p 1-65535)
+        \\                  For -sO: protocol numbers (e.g. -p 0-255)
         \\  -F              Fast scan (top 100 ports)
         \\  --top-ports <n> Most common N ports
         \\
