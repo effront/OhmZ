@@ -8,6 +8,7 @@ const blackrock = @import("blackrock.zig");
 const tx_mod = @import("tx.zig");
 const rx_mod = @import("rx.zig");
 const connect_mod = @import("connect.zig");
+const connect_uring_mod = if (builtin.os.tag == .linux) @import("connect_uring.zig") else struct {};
 const stats_mod = @import("stats.zig");
 const progress_mod = @import("progress.zig");
 const output_mod = @import("output.zig");
@@ -137,6 +138,11 @@ pub fn main() !void {
     var connect_engine: ?connect_mod.ConnectEngine = null;
     defer if (connect_engine) |*ce| ce.deinit();
 
+    var uring_engine: if (builtin.os.tag == .linux) ?connect_uring_mod.ConnectUringEngine else ?void = null;
+    defer if (comptime builtin.os.tag == .linux) {
+        if (uring_engine) |*ue| ue.deinit();
+    };
+
     var rx_engine: ?rx_mod.RxEngine = null;
     defer if (rx_engine) |*re| re.deinit();
 
@@ -235,18 +241,53 @@ pub fn main() !void {
         srx_handle.join();
         bar.join();
     } else if (config.scan_type == .connect) {
-        connect_engine = connect_mod.ConnectEngine.init(
-            allocator,
-            &target_space,
-            &scan_stats,
-            rate,
-            seed_bytes,
-            config.shard_id,
-            config.shard_total,
-            0,
-        );
+        if (comptime builtin.os.tag == .linux) {
+            if (connect_uring_mod.ConnectUringEngine.init(
+                allocator,
+                &target_space,
+                &scan_stats,
+                rate,
+                seed_bytes,
+                config.shard_id,
+                config.shard_total,
+                0,
+            )) |ue| {
+                uring_engine = ue;
+                try stderr.writeAll("  Engine: io_uring\n");
+            } else |_| {
+                connect_engine = connect_mod.ConnectEngine.init(
+                    allocator,
+                    &target_space,
+                    &scan_stats,
+                    rate,
+                    seed_bytes,
+                    config.shard_id,
+                    config.shard_total,
+                    0,
+                );
+            }
+        } else {
+            connect_engine = connect_mod.ConnectEngine.init(
+                allocator,
+                &target_space,
+                &scan_stats,
+                rate,
+                seed_bytes,
+                config.shard_id,
+                config.shard_total,
+                0,
+            );
+        }
 
-        connect_engine.?.run();
+        if (comptime builtin.os.tag == .linux) {
+            if (uring_engine) |*ue| {
+                ue.run();
+            } else if (connect_engine) |*ce| {
+                ce.run();
+            }
+        } else {
+            if (connect_engine) |*ce| ce.run();
+        }
         bar.join();
     } else {
         var tx_engine = tx_mod.TxEngine.init(
@@ -301,7 +342,12 @@ pub fn main() !void {
         pre.results.open_list.items
     else if (sctp_rx_engine) |*sre|
         sre.results.open_list.items
-    else if (connect_engine) |*ce|
+    else if (comptime builtin.os.tag == .linux) blk: {
+        if (uring_engine) |*ue| break :blk ue.results.open_list.items;
+        if (connect_engine) |*ce| break :blk ce.results.open_list.items;
+        if (rx_engine) |*re| break :blk re.results.open_list.items;
+        break :blk @as([]rx_mod.OpenPort, &.{});
+    } else if (connect_engine) |*ce|
         ce.results.open_list.items
     else if (rx_engine) |*re|
         re.results.open_list.items
