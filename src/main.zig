@@ -19,7 +19,7 @@ const scripts_mod = @import("scripts.zig");
 const proto_scan = @import("proto_scan.zig");
 const sctp_mod = @import("sctp.zig");
 
-const VERSION = "0.7.2";
+const VERSION = "0.8.0";
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
