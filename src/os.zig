@@ -725,7 +725,7 @@ fn setOs(info: *OsInfo, os_name: []const u8, os_family: []const u8, confidence: 
 }
 
 fn sendRst(fd: std.posix.fd_t, src_ip: u32, src_port: u16, dst_ip: u32, dst_port: u16, seq: u32) void {
-    var tmpl = packet.TcpTemplate.initWithFlags(src_ip, src_port, packet.TcpFlags.RST);
+    var tmpl = packet.TcpTemplate.initWithFlags(src_ip, src_port, packet.TcpFlags.RST, null, false, null);
     tmpl.patch(dst_ip, dst_port, seq);
 
     const dest = std.posix.sockaddr.in{
@@ -736,7 +736,7 @@ fn sendRst(fd: std.posix.fd_t, src_ip: u32, src_port: u16, dst_ip: u32, dst_port
 
     _ = std.posix.sendto(
         fd,
-        &tmpl.buf,
+        tmpl.buf[0..tmpl.total_len],
         0,
         @ptrCast(&dest),
         @sizeOf(std.posix.sockaddr.in),

@@ -8,6 +8,7 @@ const blackrock = @import("blackrock.zig");
 const tx_mod = @import("tx.zig");
 const rx_mod = @import("rx.zig");
 const connect_mod = @import("connect.zig");
+const connect_uring_mod = if (builtin.os.tag == .linux) @import("connect_uring.zig") else struct {};
 const stats_mod = @import("stats.zig");
 const progress_mod = @import("progress.zig");
 const output_mod = @import("output.zig");
@@ -15,6 +16,8 @@ const banner_mod = @import("banner.zig");
 const os_mod = @import("os.zig");
 const traceroute_mod = @import("traceroute.zig");
 const scripts_mod = @import("scripts.zig");
+const proto_scan = @import("proto_scan.zig");
+const sctp_mod = @import("sctp.zig");
 
 const VERSION = "0.7.2";
 
@@ -33,6 +36,8 @@ pub fn main() !void {
             error.InvalidPort => stderr.writeAll("error: invalid port specification\n\n") catch {},
             error.InvalidShard => stderr.writeAll("error: invalid --shard (use N/M, e.g. 1/4)\n\n") catch {},
             error.InvalidTimingTemplate => stderr.writeAll("error: invalid timing template (use -T0 to -T5)\n\n") catch {},
+            error.InvalidDecoy => stderr.writeAll("error: invalid decoy IP address\n\n") catch {},
+            error.InvalidMtu => stderr.writeAll("error: invalid MTU (must be multiple of 8, min 8)\n\n") catch {},
             error.UnknownFlag => stderr.writeAll("error: unknown flag\n\n") catch {},
             error.MissingArgValue => stderr.writeAll("error: flag requires a value\n\n") catch {},
             else => stderr.writeAll("error: failed to parse arguments\n\n") catch {},
@@ -65,15 +70,17 @@ pub fn main() !void {
     const rate = config.effectiveRate();
     const scan_name = scanTypeName(config.scan_type);
 
+    const unit_label: []const u8 = if (config.scan_type == .protocol_scan) "protocols" else "ports";
     try stderr.print("\n  \x1b[1;36mOhmZ {s}\x1b[0m - Network Scanner\n" ++
         "  Scan: {s} | Source: {s} | Rate: {d} pps\n" ++
-        "  Targets: {d} IPs x {d} ports = {d} probes\n", .{
+        "  Targets: {d} IPs x {d} {s} = {d} probes\n", .{
         VERSION,
         scan_name,
         src_ip_str,
         rate,
         target_space.total_ips,
         target_space.total_ports,
+        unit_label,
         target_space.total_targets,
     });
     {
@@ -117,7 +124,7 @@ pub fn main() !void {
     }
     try stderr.writeAll("\n");
 
-    const src_port: u16 = 40000 + @as(u16, @truncate(@as(u64, @bitCast(std.time.milliTimestamp())) % 20000));
+    const src_port: u16 = config.source_port orelse (40000 + @as(u16, @truncate(@as(u64, @bitCast(std.time.milliTimestamp())) % 20000)));
     const syn_cookie = cookie_mod.SynCookie.init();
 
     var scan_stats = stats_mod.ScanStats.init(target_space.total_targets);
@@ -131,22 +138,156 @@ pub fn main() !void {
     var connect_engine: ?connect_mod.ConnectEngine = null;
     defer if (connect_engine) |*ce| ce.deinit();
 
+    var uring_engine: if (builtin.os.tag == .linux) ?connect_uring_mod.ConnectUringEngine else ?void = null;
+    defer if (comptime builtin.os.tag == .linux) {
+        if (uring_engine) |*ue| ue.deinit();
+    };
+
     var rx_engine: ?rx_mod.RxEngine = null;
     defer if (rx_engine) |*re| re.deinit();
 
-    if (config.scan_type == .connect) {
-        connect_engine = connect_mod.ConnectEngine.init(
-            allocator,
+    var proto_rx_engine: ?proto_scan.ProtoRxEngine = null;
+    defer if (proto_rx_engine) |*pre| pre.deinit();
+
+    var sctp_rx_engine: ?sctp_mod.SctpRxEngine = null;
+    defer if (sctp_rx_engine) |*sre| sre.deinit();
+
+    if (config.scan_type == .protocol_scan) {
+        var proto_tx = proto_scan.ProtoTxEngine.init(
             &target_space,
             &scan_stats,
+            src_ip,
+            src_port,
             rate,
             seed_bytes,
             config.shard_id,
             config.shard_total,
             0,
-        );
+        ) catch |err| {
+            try stderr.print("error: could not open raw socket - {any}\nHint: run with sudo or set CAP_NET_RAW\n", .{err});
+            scan_stats.markDone();
+            bar.join();
+            std.process.exit(1);
+        };
+        defer proto_tx.deinit();
 
-        connect_engine.?.run();
+        const drain_secs = computeDrain(target_space.total_targets, rate);
+
+        proto_rx_engine = proto_scan.ProtoRxEngine.init(
+            allocator,
+            &scan_stats,
+            drain_secs,
+            &target_space,
+        ) catch |err| {
+            try stderr.print("error: could not open capture socket - {any}\n", .{err});
+            scan_stats.markDone();
+            bar.join();
+            std.process.exit(1);
+        };
+
+        const tx_handle = try std.Thread.spawn(.{}, protoTxThreadFn, .{&proto_tx});
+        const rx_handle = try std.Thread.spawn(.{}, protoRxThreadFn, .{&proto_rx_engine.?});
+
+        tx_handle.join();
+        std.time.sleep(drain_secs * std.time.ns_per_s);
+        scan_stats.markDone();
+
+        rx_handle.join();
+        bar.join();
+    } else if (config.scan_type == .sctp_init or config.scan_type == .sctp_cookie_echo) {
+        var sctp_tx = sctp_mod.SctpTxEngine.init(
+            &syn_cookie,
+            &target_space,
+            &scan_stats,
+            src_ip,
+            src_port,
+            rate,
+            seed_bytes,
+            config.shard_id,
+            config.shard_total,
+            0,
+            config.scan_type,
+        ) catch |err| {
+            try stderr.print("error: could not open raw socket - {any}\nHint: run with sudo or set CAP_NET_RAW\n", .{err});
+            scan_stats.markDone();
+            bar.join();
+            std.process.exit(1);
+        };
+        defer sctp_tx.deinit();
+
+        const sctp_drain = computeDrain(target_space.total_targets, rate);
+
+        sctp_rx_engine = sctp_mod.SctpRxEngine.init(
+            allocator,
+            &syn_cookie,
+            &scan_stats,
+            src_port,
+            config.scan_type,
+            sctp_drain,
+        ) catch |err| {
+            try stderr.print("error: could not open capture socket - {any}\n", .{err});
+            scan_stats.markDone();
+            bar.join();
+            std.process.exit(1);
+        };
+
+        const stx_handle = try std.Thread.spawn(.{}, sctpTxThreadFn, .{&sctp_tx});
+        const srx_handle = try std.Thread.spawn(.{}, sctpRxThreadFn, .{&sctp_rx_engine.?});
+
+        stx_handle.join();
+        std.time.sleep(sctp_drain * std.time.ns_per_s);
+        scan_stats.markDone();
+
+        srx_handle.join();
+        bar.join();
+    } else if (config.scan_type == .connect) {
+        if (comptime builtin.os.tag == .linux) {
+            if (connect_uring_mod.ConnectUringEngine.init(
+                allocator,
+                &target_space,
+                &scan_stats,
+                rate,
+                seed_bytes,
+                config.shard_id,
+                config.shard_total,
+                0,
+            )) |ue| {
+                uring_engine = ue;
+                try stderr.writeAll("  Engine: io_uring\n");
+            } else |_| {
+                connect_engine = connect_mod.ConnectEngine.init(
+                    allocator,
+                    &target_space,
+                    &scan_stats,
+                    rate,
+                    seed_bytes,
+                    config.shard_id,
+                    config.shard_total,
+                    0,
+                );
+            }
+        } else {
+            connect_engine = connect_mod.ConnectEngine.init(
+                allocator,
+                &target_space,
+                &scan_stats,
+                rate,
+                seed_bytes,
+                config.shard_id,
+                config.shard_total,
+                0,
+            );
+        }
+
+        if (comptime builtin.os.tag == .linux) {
+            if (uring_engine) |*ue| {
+                ue.run();
+            } else if (connect_engine) |*ce| {
+                ce.run();
+            }
+        } else {
+            if (connect_engine) |*ce| ce.run();
+        }
         bar.join();
     } else {
         var tx_engine = tx_mod.TxEngine.init(
@@ -161,6 +302,7 @@ pub fn main() !void {
             config.shard_total,
             0,
             config.scan_type,
+            &config,
         ) catch |err| {
             try stderr.print("error: could not open raw socket - {any}\nHint: run with sudo or set CAP_NET_RAW\n", .{err});
             scan_stats.markDone();
@@ -196,7 +338,16 @@ pub fn main() !void {
         bar.join();
     }
 
-    const open_ports = if (connect_engine) |*ce|
+    const open_ports = if (proto_rx_engine) |*pre|
+        pre.results.open_list.items
+    else if (sctp_rx_engine) |*sre|
+        sre.results.open_list.items
+    else if (comptime builtin.os.tag == .linux) blk: {
+        if (uring_engine) |*ue| break :blk ue.results.open_list.items;
+        if (connect_engine) |*ce| break :blk ce.results.open_list.items;
+        if (rx_engine) |*re| break :blk re.results.open_list.items;
+        break :blk @as([]rx_mod.OpenPort, &.{});
+    } else if (connect_engine) |*ce|
         ce.results.open_list.items
     else if (rx_engine) |*re|
         re.results.open_list.items
@@ -309,6 +460,8 @@ pub fn main() !void {
         }
     }
 
+    const proto_str = sctp_mod.protocolName(config.scan_type);
+
     // Console output
     if (open_ports.len > 0) {
         const multi_host = blk: {
@@ -320,6 +473,7 @@ pub fn main() !void {
             break :blk false;
         };
 
+        const is_proto_scan = config.scan_type == .protocol_scan;
         const has_versions = banners != null;
         try stderr.writeAll("\n");
 
@@ -330,47 +484,60 @@ pub fn main() !void {
 
             const not_shown = snap.sent -| snap.open;
             if (not_shown > 0) {
-                try stderr.print("Not shown: {d} closed/filtered ports\n", .{not_shown});
+                if (is_proto_scan) {
+                    try stderr.print("Not shown: {d} closed/filtered protocols\n", .{not_shown});
+                } else {
+                    try stderr.print("Not shown: {d} closed/filtered ports\n", .{not_shown});
+                }
             }
 
-            if (has_versions) {
+            if (is_proto_scan) {
+                try stderr.writeAll("PROTOCOL  STATE   NAME\n");
+            } else if (has_versions) {
                 try stderr.writeAll("PORT      STATE   SERVICE        VERSION\n");
             } else {
                 try stderr.writeAll("PORT      STATE   SERVICE\n");
             }
 
             for (open_ports, 0..) |r, i| {
-                var pbuf: [12]u8 = undefined;
-                const pstr = std.fmt.bufPrint(&pbuf, "{d}/tcp", .{r.port}) catch "?/tcp";
-                var svc_buf: [40]u8 = undefined;
-                const svc = if (has_versions) blk: {
-                    const detected = banners.?[i].name();
-                    const base = if (detected.len > 0) detected else serviceName(r.port);
-                    if (banners.?[i].tls and !std.mem.startsWith(u8, base, "ssl/") and !std.mem.eql(u8, base, "https") and !std.mem.eql(u8, base, "imaps") and !std.mem.eql(u8, base, "smtps") and !std.mem.eql(u8, base, "ftps") and !std.mem.eql(u8, base, "ldaps") and !std.mem.eql(u8, base, "pop3s") and !std.mem.eql(u8, base, "telnets")) {
-                        break :blk std.fmt.bufPrint(&svc_buf, "ssl/{s}", .{base}) catch base;
-                    }
-                    break :blk base;
-                } else serviceName(r.port);
-                if (has_versions) {
-                    const ver = banners.?[i].version();
-                    const ext = banners.?[i].extra();
-                    if (ver.len > 0 and ext.len > 0) {
-                        try stderr.print("{s:<9} \x1b[32mopen\x1b[0m    {s:<14} {s} ({s})\n", .{ pstr, svc, ver, ext });
-                    } else if (ver.len > 0) {
-                        try stderr.print("{s:<9} \x1b[32mopen\x1b[0m    {s:<14} {s}\n", .{ pstr, svc, ver });
-                    } else if (ext.len > 0) {
-                        try stderr.print("{s:<9} \x1b[32mopen\x1b[0m    {s:<14} ({s})\n", .{ pstr, svc, ext });
+                if (is_proto_scan) {
+                    const proto_num: u8 = @intCast(r.port & 0xFF);
+                    var pbuf2: [12]u8 = undefined;
+                    const pstr2 = std.fmt.bufPrint(&pbuf2, "{d}", .{proto_num}) catch "?";
+                    const pname = packet.protocolName(proto_num);
+                    try stderr.print("{s:<9} \x1b[32mopen\x1b[0m    {s}\n", .{ pstr2, pname });
+                } else {
+                    var pbuf: [16]u8 = undefined;
+                    const pstr = std.fmt.bufPrint(&pbuf, "{d}/{s}", .{ r.port, proto_str }) catch "?";
+                    var svc_buf: [40]u8 = undefined;
+                    const svc = if (has_versions) blk: {
+                        const detected = banners.?[i].name();
+                        const base = if (detected.len > 0) detected else serviceName(r.port);
+                        if (banners.?[i].tls and !std.mem.startsWith(u8, base, "ssl/") and !std.mem.eql(u8, base, "https") and !std.mem.eql(u8, base, "imaps") and !std.mem.eql(u8, base, "smtps") and !std.mem.eql(u8, base, "ftps") and !std.mem.eql(u8, base, "ldaps") and !std.mem.eql(u8, base, "pop3s") and !std.mem.eql(u8, base, "telnets")) {
+                            break :blk std.fmt.bufPrint(&svc_buf, "ssl/{s}", .{base}) catch base;
+                        }
+                        break :blk base;
+                    } else serviceName(r.port);
+                    if (has_versions) {
+                        const ver = banners.?[i].version();
+                        const ext = banners.?[i].extra();
+                        if (ver.len > 0 and ext.len > 0) {
+                            try stderr.print("{s:<9} \x1b[32mopen\x1b[0m    {s:<14} {s} ({s})\n", .{ pstr, svc, ver, ext });
+                        } else if (ver.len > 0) {
+                            try stderr.print("{s:<9} \x1b[32mopen\x1b[0m    {s:<14} {s}\n", .{ pstr, svc, ver });
+                        } else if (ext.len > 0) {
+                            try stderr.print("{s:<9} \x1b[32mopen\x1b[0m    {s:<14} ({s})\n", .{ pstr, svc, ext });
+                        } else {
+                            try stderr.print("{s:<9} \x1b[32mopen\x1b[0m    {s}\n", .{ pstr, svc });
+                        }
                     } else {
                         try stderr.print("{s:<9} \x1b[32mopen\x1b[0m    {s}\n", .{ pstr, svc });
                     }
-                } else {
-                    try stderr.print("{s:<9} \x1b[32mopen\x1b[0m    {s}\n", .{ pstr, svc });
-                }
 
-                // Print script results for this port
-                if (script_results) |sr| {
-                    for (0..sr[i].count) |si| {
-                        try stderr.print("|  \x1b[33m{s}\x1b[0m: {s}\n", .{ sr[i].results[si].id(), sr[i].results[si].output() });
+                    if (script_results) |sr| {
+                        for (0..sr[i].count) |si| {
+                            try stderr.print("|  \x1b[33m{s}\x1b[0m: {s}\n", .{ sr[i].results[si].id(), sr[i].results[si].output() });
+                        }
                     }
                 }
             }
@@ -388,7 +555,9 @@ pub fn main() !void {
                 }
             }
         } else {
-            if (has_versions) {
+            if (is_proto_scan) {
+                try stderr.writeAll("HOST              PROTOCOL  STATE   NAME\n");
+            } else if (has_versions) {
                 try stderr.writeAll("HOST              PORT      STATE   SERVICE        VERSION\n");
             } else {
                 try stderr.writeAll("HOST              PORT      STATE   SERVICE\n");
@@ -396,36 +565,45 @@ pub fn main() !void {
             for (open_ports, 0..) |r, i| {
                 var hbuf: [16]u8 = undefined;
                 const hstr = target_mod.formatIp(&hbuf, r.ip);
-                var pbuf: [12]u8 = undefined;
-                const pstr = std.fmt.bufPrint(&pbuf, "{d}/tcp", .{r.port}) catch "?/tcp";
-                var svc_buf2: [40]u8 = undefined;
-                const svc = if (has_versions) blk: {
-                    const detected = banners.?[i].name();
-                    const base = if (detected.len > 0) detected else serviceName(r.port);
-                    if (banners.?[i].tls and !std.mem.startsWith(u8, base, "ssl/") and !std.mem.eql(u8, base, "https") and !std.mem.eql(u8, base, "imaps") and !std.mem.eql(u8, base, "smtps") and !std.mem.eql(u8, base, "ftps") and !std.mem.eql(u8, base, "ldaps") and !std.mem.eql(u8, base, "pop3s") and !std.mem.eql(u8, base, "telnets")) {
-                        break :blk std.fmt.bufPrint(&svc_buf2, "ssl/{s}", .{base}) catch base;
-                    }
-                    break :blk base;
-                } else serviceName(r.port);
-                if (has_versions) {
-                    const ver = banners.?[i].version();
-                    const ext = banners.?[i].extra();
-                    if (ver.len > 0 and ext.len > 0) {
-                        try stderr.print("{s:<17} {s:<9} \x1b[32mopen\x1b[0m    {s:<14} {s} ({s})\n", .{ hstr, pstr, svc, ver, ext });
-                    } else if (ver.len > 0) {
-                        try stderr.print("{s:<17} {s:<9} \x1b[32mopen\x1b[0m    {s:<14} {s}\n", .{ hstr, pstr, svc, ver });
-                    } else if (ext.len > 0) {
-                        try stderr.print("{s:<17} {s:<9} \x1b[32mopen\x1b[0m    {s:<14} ({s})\n", .{ hstr, pstr, svc, ext });
+
+                if (is_proto_scan) {
+                    const proto_num: u8 = @intCast(r.port & 0xFF);
+                    var pbuf2: [12]u8 = undefined;
+                    const pstr2 = std.fmt.bufPrint(&pbuf2, "{d}", .{proto_num}) catch "?";
+                    const pname = packet.protocolName(proto_num);
+                    try stderr.print("{s:<17} {s:<9} \x1b[32mopen\x1b[0m    {s}\n", .{ hstr, pstr2, pname });
+                } else {
+                    var pbuf: [16]u8 = undefined;
+                    const pstr = std.fmt.bufPrint(&pbuf, "{d}/{s}", .{ r.port, proto_str }) catch "?";
+                    var svc_buf2: [40]u8 = undefined;
+                    const svc = if (has_versions) blk: {
+                        const detected = banners.?[i].name();
+                        const base = if (detected.len > 0) detected else serviceName(r.port);
+                        if (banners.?[i].tls and !std.mem.startsWith(u8, base, "ssl/") and !std.mem.eql(u8, base, "https") and !std.mem.eql(u8, base, "imaps") and !std.mem.eql(u8, base, "smtps") and !std.mem.eql(u8, base, "ftps") and !std.mem.eql(u8, base, "ldaps") and !std.mem.eql(u8, base, "pop3s") and !std.mem.eql(u8, base, "telnets")) {
+                            break :blk std.fmt.bufPrint(&svc_buf2, "ssl/{s}", .{base}) catch base;
+                        }
+                        break :blk base;
+                    } else serviceName(r.port);
+                    if (has_versions) {
+                        const ver = banners.?[i].version();
+                        const ext = banners.?[i].extra();
+                        if (ver.len > 0 and ext.len > 0) {
+                            try stderr.print("{s:<17} {s:<9} \x1b[32mopen\x1b[0m    {s:<14} {s} ({s})\n", .{ hstr, pstr, svc, ver, ext });
+                        } else if (ver.len > 0) {
+                            try stderr.print("{s:<17} {s:<9} \x1b[32mopen\x1b[0m    {s:<14} {s}\n", .{ hstr, pstr, svc, ver });
+                        } else if (ext.len > 0) {
+                            try stderr.print("{s:<17} {s:<9} \x1b[32mopen\x1b[0m    {s:<14} ({s})\n", .{ hstr, pstr, svc, ext });
+                        } else {
+                            try stderr.print("{s:<17} {s:<9} \x1b[32mopen\x1b[0m    {s}\n", .{ hstr, pstr, svc });
+                        }
                     } else {
                         try stderr.print("{s:<17} {s:<9} \x1b[32mopen\x1b[0m    {s}\n", .{ hstr, pstr, svc });
                     }
-                } else {
-                    try stderr.print("{s:<17} {s:<9} \x1b[32mopen\x1b[0m    {s}\n", .{ hstr, pstr, svc });
-                }
 
-                if (script_results) |sr| {
-                    for (0..sr[i].count) |si| {
-                        try stderr.print("                  |  \x1b[33m{s}\x1b[0m: {s}\n", .{ sr[i].results[si].id(), sr[i].results[si].output() });
+                    if (script_results) |sr| {
+                        for (0..sr[i].count) |si| {
+                            try stderr.print("                  |  \x1b[33m{s}\x1b[0m: {s}\n", .{ sr[i].results[si].id(), sr[i].results[si].output() });
+                        }
                     }
                 }
             }
@@ -469,19 +647,20 @@ pub fn main() !void {
         }
     }
 
-    // File output writers
-    writeOutputFiles(&config, open_ports, banners, script_results, os_results, trace_results, unique_ips_buf[0..unique_ip_count]);
+    writeOutputFiles(&config, open_ports, banners, script_results, os_results, trace_results, unique_ips_buf[0..unique_ip_count], proto_str);
 
     const avg_pps: f64 = if (snap.elapsed_secs > 0.001)
         @as(f64, @floatFromInt(snap.sent)) / snap.elapsed_secs
     else
         0;
 
-    try stderr.print("\n\x1b[1;32mDone\x1b[0m: {d} probes in {d:.1}s ({d:.0} pps) | \x1b[32m{d} open\x1b[0m ports found\n", .{
+    const done_label: []const u8 = if (config.scan_type == .protocol_scan) "protocols" else "ports";
+    try stderr.print("\n\x1b[1;32mDone\x1b[0m: {d} probes in {d:.1}s ({d:.0} pps) | \x1b[32m{d} open\x1b[0m {s} found\n", .{
         snap.sent,
         snap.elapsed_secs,
         avg_pps,
         snap.open,
+        done_label,
     });
 }
 
@@ -500,11 +679,13 @@ fn writeOutputFiles(
     os_results: ?[]os_mod.OsInfo,
     trace_results: ?[]traceroute_mod.TraceResult,
     unique_ips: []const u32,
+    proto: []const u8,
 ) void {
     const ts = std.time.timestamp();
+    const is_proto = config.scan_type == .protocol_scan;
 
     for (config.outputs.items) |out| {
-        writeOneOutput(out.format, out.path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts);
+        writeOneOutput(out.format, out.path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts, is_proto, proto);
     }
 
     if (config.output_all_prefix) |prefix| {
@@ -518,10 +699,10 @@ fn writeOutputFiles(
         const g_path = std.fmt.bufPrint(&g_buf, "{s}.gnmap", .{prefix}) catch return;
         const j_path = std.fmt.bufPrint(&j_buf, "{s}.json", .{prefix}) catch return;
 
-        writeOneOutput(.normal, n_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts);
-        writeOneOutput(.xml, x_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts);
-        writeOneOutput(.grepable, g_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts);
-        writeOneOutput(.json, j_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts);
+        writeOneOutput(.normal, n_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts, is_proto, proto);
+        writeOneOutput(.xml, x_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts, is_proto, proto);
+        writeOneOutput(.grepable, g_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts, is_proto, proto);
+        writeOneOutput(.json, j_path, open_ports, banners, script_results, os_results, trace_results, unique_ips, ts, is_proto, proto);
     }
 }
 
@@ -535,19 +716,23 @@ fn writeOneOutput(
     trace_results: ?[]traceroute_mod.TraceResult,
     unique_ips: []const u32,
     ts: i64,
+    is_proto: bool,
+    proto: []const u8,
 ) void {
     switch (format) {
         .json => {
             var w = output_mod.JsonWriter.init(path) catch return;
             for (open_ports, 0..) |r, i| {
-                w.writeRecord(makeRecord(r, banners, script_results, i, ts));
+                const rec = if (is_proto) makeProtoRecord(r, ts) else makeRecord(r, banners, script_results, i, ts, proto);
+                w.writeRecord(rec);
             }
             w.finish();
         },
         .xml => {
             var w = output_mod.XmlWriter.init(path) catch return;
             for (open_ports, 0..) |r, i| {
-                w.writeRecord(makeRecord(r, banners, script_results, i, ts));
+                const rec = if (is_proto) makeProtoRecord(r, ts) else makeRecord(r, banners, script_results, i, ts, proto);
+                w.writeRecord(rec);
             }
             writeOsTraceXml(&w, os_results, trace_results, unique_ips);
             w.finish();
@@ -555,7 +740,8 @@ fn writeOneOutput(
         .grepable => {
             var w = output_mod.GrepWriter.init(path) catch return;
             for (open_ports, 0..) |r, i| {
-                w.writeRecord(makeRecord(r, banners, script_results, i, ts));
+                const rec = if (is_proto) makeProtoRecord(r, ts) else makeRecord(r, banners, script_results, i, ts, proto);
+                w.writeRecord(rec);
             }
             w.finish();
         },
@@ -567,7 +753,8 @@ fn writeOneOutput(
                     w.writeHostHeader(r.ip);
                     last_ip = r.ip;
                 }
-                w.writeRecord(makeRecord(r, banners, script_results, i, ts));
+                const rec = if (is_proto) makeProtoRecord(r, ts) else makeRecord(r, banners, script_results, i, ts, proto);
+                w.writeRecord(rec);
             }
             writeOsTraceNormal(&w, os_results, trace_results, unique_ips);
             w.finish();
@@ -575,14 +762,28 @@ fn writeOneOutput(
         .ndjson, .binary => {
             var w = output_mod.NdjsonWriter.init(path) catch return;
             for (open_ports, 0..) |r, i| {
-                w.writeRecord(makeRecord(r, banners, script_results, i, ts));
+                const rec = if (is_proto) makeProtoRecord(r, ts) else makeRecord(r, banners, script_results, i, ts, proto);
+                w.writeRecord(rec);
             }
             w.finish();
         },
     }
 }
 
-fn makeRecord(r: rx_mod.OpenPort, banners: ?[]banner_mod.ServiceInfo, script_results: ?[]scripts_mod.HostScripts, i: usize, ts: i64) output_mod.ScanRecord {
+fn makeProtoRecord(r: rx_mod.OpenPort, ts: i64) output_mod.ScanRecord {
+    const proto_num: u8 = @intCast(r.port & 0xFF);
+    return .{
+        .ip = r.ip,
+        .port = @as(u16, proto_num),
+        .protocol = packet.protocolName(proto_num),
+        .status = "open",
+        .service = null,
+        .rtt_us = 0,
+        .timestamp = ts,
+    };
+}
+
+fn makeRecord(r: rx_mod.OpenPort, banners: ?[]banner_mod.ServiceInfo, script_results: ?[]scripts_mod.HostScripts, i: usize, ts: i64, proto: []const u8) output_mod.ScanRecord {
     var scripts_str_buf: [512]u8 = undefined;
     var scripts_str: ?[]const u8 = null;
     if (script_results) |sr| {
@@ -614,7 +815,7 @@ fn makeRecord(r: rx_mod.OpenPort, banners: ?[]banner_mod.ServiceInfo, script_res
     return .{
         .ip = r.ip,
         .port = r.port,
-        .protocol = "tcp",
+        .protocol = proto,
         .status = "open",
         .service = if (banners) |b| blk: {
             const n = b[i].name();
@@ -648,6 +849,22 @@ fn rxThreadFn(engine: *rx_mod.RxEngine) void {
     engine.run();
 }
 
+fn sctpTxThreadFn(engine: *sctp_mod.SctpTxEngine) void {
+    engine.run();
+}
+
+fn sctpRxThreadFn(engine: *sctp_mod.SctpRxEngine) void {
+    engine.run();
+}
+
+fn protoTxThreadFn(engine: *proto_scan.ProtoTxEngine) void {
+    engine.run();
+}
+
+fn protoRxThreadFn(engine: *proto_scan.ProtoRxEngine) void {
+    engine.run();
+}
+
 fn scanTypeName(st: cli.ScanType) []const u8 {
     return switch (st) {
         .syn => "TCP SYN (-sS)",
@@ -658,6 +875,9 @@ fn scanTypeName(st: cli.ScanType) []const u8 {
         .ack => "TCP ACK (-sA)",
         .window => "TCP Window (-sW)",
         .udp => "UDP (-sU)",
+        .protocol_scan => "IP Protocol (-sO)",
+        .sctp_init => "SCTP INIT (-sY)",
+        .sctp_cookie_echo => "SCTP COOKIE-ECHO (-sZ)",
     };
 }
 
