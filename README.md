@@ -24,28 +24,30 @@
 ---
 
 ```
-+===========================================================================+
++==========================================================================+
 |  OHMZ -- Zig Network Scanner                                             |
-+===========================================================================+
++==========================================================================+
 |  Asynchronous stateless network scanner written in pure Zig.             |
 |  Raw socket TX/RX on dedicated threads, SYN cookie validation,           |
 |  BlackRock target randomization, sub-microsecond packet templating.      |
 |  Single static binary, zero dependencies, cross-compiled from one host.  |
-+===========================================================================+
++==========================================================================+
 ```
 
 ```
-+---------------------------------------------------------------------------+
++--------------------------------------------------------------------------+
 |  Speed: 100K+ pps (AF_PACKET), 500K+ pps (io_uring)                      |
 |  Memory: < 50MB RSS for /16 full-port scan                               |
 |  Binary: < 5MB static, no libc, no libpcap                               |
 |  Stateless: SYN cookies via SipHash-2-4, no per-connection table         |
 |  Randomization: BlackRock cipher (Feistel network) over IP x port space  |
+|  Protocols: TCP (7 scan types) + UDP + SCTP (INIT/COOKIE-ECHO) + IP      |
+|  Evasion: decoys, fragmentation, source port, TTL, badsum, data padding  |
+|  Plugins: 15 comptime scripts, zero-cost inline dispatch                 |
 |  Progress: Native ANSI progress bar on dedicated UI thread               |
 |  Resume: Pause with Ctrl+C, resume from exact index                      |
 |  Sharding: --shard N/M for distributed scanning, zero overlap            |
-|  IPv6: Dual-stack native from day one                                    |
-+---------------------------------------------------------------------------+
++--------------------------------------------------------------------------+
 ```
 
 ---
@@ -68,11 +70,11 @@
 |  [x] UDP (-sU)       -- protocol-specific payloads (DNS, SNMP, NTP)       |
 |                                                                           |
 |  SCTP                                                                     |
-|  [ ] INIT (-sY)      -- SCTP equivalent of SYN scan                       |
-|  [ ] COOKIE-ECHO     -- evades INIT-only firewalls                        |
+|  [x] INIT (-sY)      -- SCTP equivalent of SYN scan (CRC32c checksum)     |
+|  [x] COOKIE-ECHO(-sZ)-- evades INIT-only firewalls, inverted logic        |
 |                                                                           |
 |  OTHER                                                                    |
-|  [ ] IP Protocol      -- enumerate supported IP protocols per host        |
+|  [x] IP Protocol (-sO) -- enumerate supported IP protocols per host       |
 +---------------------------------------------------------------------------+
 ```
 
@@ -110,7 +112,7 @@
 
 ```
 +---------------------------------------------------------------------------+
-|  SCRIPT SCANNING (-sC)                                                    |
+|  SCRIPT SCANNING (-sC) -- 15 comptime plugins, zero-cost dispatch         |
 |  [x] http-title       -- extract page title from HTTP response            |
 |  [x] http-robots      -- parse robots.txt disallow entries                |
 |  [x] http-openapi     -- detect OpenAPI spec, extract API title           |
@@ -120,6 +122,12 @@
 |  [x] ssh-hostkey      -- SSH version string and host key                  |
 |  [x] smtp-commands    -- EHLO extension enumeration                       |
 |  [x] mysql-info       -- version, auth plugin, capabilities               |
+|  [x] ssl-cert         -- TLS certificate CN/SAN extraction                |
+|  [x] smb2-security    -- SMB2 negotiate, security mode detection          |
+|  [x] ldap-rootdse     -- LDAP root DSE enumeration                        |
+|  [x] xmpp-info        -- XMPP stream features and mechanisms              |
+|  [x] socks-auth       -- SOCKS5 authentication method detection           |
+|  [x] rdp-ntlm         -- RDP NTLM authentication info extraction          |
 |                                                                           |
 |  OS FINGERPRINTING (-O)                                                   |
 |  [x] TCP SYN probe    -- sends SYN, analyzes SYN-ACK response             |
@@ -145,13 +153,41 @@
 ```
 +---------------------------------------------------------------------------+
 |  FIREWALL / IDS EVASION                                                   |
-|  [x] Decoy IPs       -- mix real packets with decoy source addresses      |
-|  [x] Fragmentation   -- split packets at custom MTU boundaries            |
-|  [x] Source Port Pin  -- fix source port (e.g. 53 to mimic DNS)           |
-|  [x] TTL Control      -- custom TTL to evade traceroute-based IDS         |
-|  [x] Scan Delay       -- per-host delay between probes                    |
-|  [ ] Idle/Zombie      -- bounce scan off idle host (no IP exposure)       |
-|  [ ] Spoofed Source   -- fake source IP (decoy/idle scan modes)           |
+|  [x] Decoy IPs (-D)   -- mix real packets with decoy source addresses     |
+|  [x] Fragmentation    -- split packets at custom MTU boundaries (-f)      |
+|  [x] Source Port (-g)  -- fix source port (e.g. 53 to mimic DNS)          |
+|  [x] TTL Control       -- custom TTL to evade traceroute-based IDS        |
+|  [x] Scan Delay        -- per-host delay between probes (--scan-delay)    |
+|  [x] Bad Checksum      -- corrupt TCP checksum for FW detection (--badsum)|
+|  [x] Data Length        -- random payload padding (--data-length)         |
+|  [ ] Idle/Zombie        -- bounce scan off idle host (no IP exposure)     |
+|  [ ] Spoofed Source     -- fake source IP (decoy/idle scan modes)         |
+|  [ ] MAC Spoofing       -- custom source MAC via AF_PACKET L2             |
++---------------------------------------------------------------------------+
+```
+
+</details>
+
+<details>
+<summary><kbd>io_uring Connect Engine (click to expand)</kbd></summary>
+
+```
++---------------------------------------------------------------------------+
+|  io_uring CONNECT ENGINE (Linux kernel >= 5.6)                            |
++---------------------------------------------------------------------------+
+|  Ring size: 8192 SQEs                                                     |
+|  Linked SQEs: connect() + link_timeout() per probe (1500ms)               |
+|  Slot pool: 4096 slots with O(1) free-stack alloc/release                 |
+|  Rate control: token-bucket (same as poll engine)                         |
+|  Fallback: auto-detects kernel support, falls back to poll() silently     |
+|  Result: ~2-3x throughput improvement on connect scans                    |
++---------------------------------------------------------------------------+
+|  How it works:                                                            |
+|  1. submit socket() SQE -> get fd                                         |
+|  2. submit connect() SQE linked to link_timeout()                         |
+|  3. CQE result: 0 = open, -ECONNREFUSED = closed, -ETIMEDOUT = filtered   |
+|  4. submit close() SQE                                                    |
+|  5. reuse slot for next target                                            |
 +---------------------------------------------------------------------------+
 ```
 
@@ -233,6 +269,50 @@ sudo ohmz -sS -sV -p 1-65535 -oA results 10.0.0.0/24
 sudo ohmz -sU -sV -p 53,161,123 10.0.0.0/24
 ```
 
+### Sample output
+
+```
+$ sudo ohmz -sS -sV -sC 192.168.1.100
+
+  OhmZ 0.8.0 - Network Scanner
+  Target: 192.168.1.100 (1 host)
+  Ports: top 1000
+  Scan: TCP SYN (-sS)
+  Rate: 1000 pps
+  Engine: raw socket
+
+100% ██████████████████████████████ 1.0K pps ETA: 0s | sent:1000 recv:998 open:5
+
+PORT      STATE   SERVICE        VERSION
+22/tcp    open    ssh            OpenSSH 8.9p1 Ubuntu
+80/tcp    open    nginx          nginx/1.24.0
+443/tcp   open    ssl/nginx      nginx/1.24.0
+3306/tcp  open    mysql          MySQL 8.0.36
+8443/tcp  open    ssl/CloudPanel nginx/1.24.0
+
+| http-title (80): CloudPanel - Login
+| ssl-cert (443): CN=server.example.com
+| mysql-info (3306): MySQL 8.0.36, auth=caching_sha2_password
+| ssh-hostkey (22): OpenSSH 8.9p1 Ubuntu
+
+Completed: 5 open ports on 1 host in 1.2s
+```
+
+```
+$ sudo ohmz -sO 10.0.0.1
+
+  OhmZ 0.8.0 - Network Scanner
+  Scan: IP Protocol (-sO)
+
+PROTOCOL  STATE   NAME
+1         open    icmp
+6         open    tcp
+17        open    udp
+132       closed  sctp
+
+Completed: 3 open protocols on 1 host in 0.8s
+```
+
 ### Cross-compile
 
 ```bash
@@ -255,11 +335,15 @@ zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe
 +======================+====================================================+
 |  Language            |  Zig 0.14.1 (stable)                               |
 |  Packet Engine       |  Raw AF_PACKET / io_uring / fallback raw sockets   |
+|  Protocols           |  TCP (7 types), UDP, SCTP (CRC32c), IP Protocol    |
 |  Concurrency         |  Zig std.Thread + atomic counters (lock-free)      |
 |  Memory              |  Explicit allocators(GPA dev, FixedBuffer hot path)|
 |  Hashing             |  SipHash-2-4 (SYN cookies + BlackRock)             |
+|  Checksums           |  Internet checksum (TCP/IP), CRC32c (SCTP)         |
 |  Randomization       |  BlackRock cipher (Feistel network permutation)    |
 |  Rate Control        |  256-bucket sliding window with adaptive batching  |
+|  Evasion             |  Decoys, fragmentation, TTL, badsum, data padding  |
+|  Plugins             |  15 comptime scripts, inline for dispatch          |
 |  Output              |  JSON, XML (nmap-compat), Grepable, Normal, NDJSON |
 |  Build               |  zig build (native, no cmake/make/autotools)       |
 |  Binary              |  100% static, no libc, no external deps            |
@@ -274,10 +358,15 @@ zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe
 |  Memory model        |  Explicit  |  malloc     |  malloc    |
 |  Binary size         |  < 5 MB    |  ~4 MB+deps |  ~200 KB   |
 |  Dependencies        |  0         |  pcap+lua+  |  pcap      |
-|  IPv6                |  Native    |  Partial    |  Partial   |
 |  Scan model          |  Stateless |  Stateful   |  Stateless |
+|  TCP scan types      |  7         |  7          |  1 (SYN)   |
+|  SCTP scans          |  Yes       |  Yes        |  Partial   |
+|  IP protocol scan    |  Yes       |  Yes        |  No        |
+|  Evasion flags       |  7         |  10+        |  0         |
 |  Extensibility       |  comptime  |  Lua/NSE    |  None      |
 |  io_uring            |  Yes       |  No         |  No        |
+|  OS fingerprint      |  Yes       |  Yes        |  No        |
+|  Script engine       |  15 native |  600+ NSE   |  None      |
 +======================+============+=============+============+
 ```
 
@@ -317,12 +406,18 @@ zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe
 |   io_uring     |  | - Per-scan-type  |  |                  |
 |                |  |   response logic |  |                  |
 +----------------+  +------------------+  +------------------+
-| ConnectEngine  |           |
-| - Kernel TCP   |           v
-| - No root req  |  +------------------+
-| - Non-blocking |  | Drain Timer      |
-|   poll()       |  | - Proportional   |
-+----------------+  | - Rate-aware     |
+| ConnectEngine  |  +------------------+
+| - Kernel TCP   |  | SCTP Engine      |
+| - No root req  |  | - INIT / COOKIE  |
+| - poll() or    |  | - CRC32c cksum   |
+|   io_uring     |  | - TX + RX threads|
++----------------+  +------------------+
+| ProtoScanEngine|           |
+| - IP proto enum|           v
+| - ICMP parsing |  +------------------+
+| - AF_PACKET RX |  | Drain Timer      |
++----------------+  | - Proportional   |
+                    | - Rate-aware     |
                     +------------------+
          |                    |
          v                    v
@@ -347,8 +442,8 @@ zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe
 |  Sync: std.atomic.Value (lock-free, monotonic ordering)                   |
 |  Zero mutexes on hot path. UI reads stale-by-250ms, which is fine.        |
 +---------------------------------------------------------------------------+
-|  Connect mode: batch 512 concurrent sockets, poll() loop with deadline.   |
-|  No raw sockets needed - uses kernel TCP connect().                       |
+|  Connect mode: io_uring (8192 ring, kernel 5.6+) with auto-fallback to    |
+|  poll() (4096 concurrent sockets). No raw sockets - kernel TCP connect(). |
 +---------------------------------------------------------------------------+
 ```
 
@@ -359,13 +454,16 @@ OhmZ/
   src/
     main.zig              Entry point, thread orchestration, output wiring
     cli.zig               Argument parser, ScanConfig, nmap-compatible flags
-    packet.zig            TcpTemplate: IP+TCP header construction, checksums
-    tx.zig                TX engine: raw socket packet transmission
+    packet.zig            TcpTemplate, SCTP/ICMP/UDP headers, checksums
+    tx.zig                TX engine: raw socket transmission + evasion (decoys, frag)
     rx.zig                RX engine: response capture, per-scan-type logic
     connect.zig           ConnectEngine: batch concurrent connect() for -sT
+    connect_uring.zig     ConnectUringEngine: io_uring backend (kernel >= 5.6)
+    sctp.zig              SCTP engine: INIT/COOKIE-ECHO scans, CRC32c checksum
+    proto_scan.zig        IP Protocol scan: TX/RX engines, ICMP unreachable parsing
     cookie.zig            SipHash-2-4 SYN cookie generation/validation
     os.zig                OS fingerprinting: TCP stack analysis (TTL, window, options)
-    scripts.zig           Script engine (http-title, openapi, 404, proxy, etc.)
+    scripts.zig           Plugin registry: comptime dispatch over 15 plugins
     traceroute.zig        UDP traceroute with ICMP listener
     blackrock.zig         BlackRock cipher: O(1) target space permutation
     throttle.zig          Rate limiter: 256-bucket sliding window
@@ -377,6 +475,23 @@ OhmZ/
     banner.zig            Banner grabbing: 16 protocols + HTTP fingerprinting
     tls.zig               TLS handshake: ClientHello, ALPN, cert/SAN parsing
     sigs.zig              Data-driven signatures (@embedFile comptime parser)
+    plugins/
+      common.zig          Shared types (PluginMeta, ScriptResult) and helpers
+      http_title.zig      Extract page title from HTTP response
+      http_robots.zig     Parse robots.txt disallow entries
+      http_openapi.zig    Detect OpenAPI spec, extract API title
+      http_docs.zig       Detect Swagger UI / ReDoc documentation
+      http_404.zig        Fingerprint framework from error pages
+      http_proxy.zig      Detect reverse proxy (Traefik/HAProxy/Envoy)
+      ssh_hostkey.zig     SSH version string and host key
+      smtp_commands.zig   EHLO extension enumeration
+      mysql_info.zig      MySQL version, auth plugin, capabilities
+      ssl_cert.zig        TLS certificate CN/SAN extraction
+      smb2_security.zig   SMB2 negotiate, security mode detection
+      ldap_rootdse.zig    LDAP root DSE enumeration
+      xmpp_info.zig       XMPP stream features and mechanisms
+      socks_auth.zig      SOCKS5 auth method detection
+      rdp_ntlm.zig        RDP NTLM authentication info
     data/
       service-probes      Signature definitions (35 sigs, pipe-delimited)
   build.zig               Build system (static, cross-compile)
@@ -444,6 +559,7 @@ SCAN TYPES:
   -sF / -sX / -sN         FIN / XMAS / NULL
   -sA / -sW               ACK / Window
   -sY / -sZ               SCTP INIT / COOKIE-ECHO
+  -sO                     IP Protocol scan (enumerate protocols per host)
 
 DISCOVERY:
   -Pn                     Skip discovery (assume all hosts up)
@@ -474,11 +590,13 @@ PERFORMANCE:
   --max-retries <n>       Retransmissions (default: 2)
 
 EVASION:
-  --decoys <ips>          Decoy source IPs
-  --mtu <bytes>           IP fragmentation
-  --source-port <p>       Fixed source port
+  -D <d1,ME,d2>          Decoy source IPs (ME = your real IP position)
+  -f / --mtu <bytes>      IP fragmentation (default MTU=8 with -f)
+  -g / --source-port <p>  Fixed source port (e.g. 53 to mimic DNS)
   --scan-delay <ms>       Per-host probe delay
   --ttl <n>               Custom TTL
+  --badsum                Corrupt TCP checksum (firewall/IDS detection)
+  --data-length <n>       Append N random bytes to packets
 
 DISTRIBUTED:
   --shard <N>/<total>     Deterministic sharding
@@ -505,8 +623,17 @@ sudo ohmz -F 10.10.10.1
 # Aggressive scan (banner + scripts + OS + traceroute)
 sudo ohmz -A -sT -p 1-65535 target.com
 
+# SCTP INIT scan
+sudo ohmz -sY -p 2905,5060,5061 target.com
+
+# IP Protocol scan (enumerate supported protocols)
+sudo ohmz -sO target.com
+
 # Stealth scan with evasion
-sudo ohmz -sF --scan-delay 500 --decoys 10.0.0.5,10.0.0.9 -T1 target.com
+sudo ohmz -sF -D 10.0.0.5,ME,10.0.0.9 -g 53 --scan-delay 500 -T1 target.com
+
+# Fragmented scan with bad checksum for IDS detection
+sudo ohmz -sS -f --badsum --data-length 24 target.com
 
 # Distributed: machine 1 of 4
 sudo ohmz -sS -p 1-65535 --shard 1/4 --rate 50000 10.0.0.0/8
@@ -516,6 +643,18 @@ sudo ohmz --resume ohmz-resume.json
 
 # Firewall rule mapping
 sudo ohmz -sA -p 1-1024 target.com
+
+# SCTP services (SIP, DIAMETER, S1AP)
+sudo ohmz -sY -sV -p 2905,3868,5060,36412 voip-server.com
+
+# SCTP COOKIE-ECHO (bypasses INIT-only firewalls)
+sudo ohmz -sZ -p 2905,3868 target.com
+
+# Full evasion: decoys + frag + spoofed source port + custom TTL
+sudo ohmz -sS -D 10.0.0.1,10.0.0.2,ME,10.0.0.3 -f -g 53 --ttl 128 target.com
+
+# Protocol enumeration + all outputs
+sudo ohmz -sO -oA proto_results target.com
 ```
 
 ---
@@ -649,9 +788,16 @@ zig build -Dtarget=arm-linux-gnueabihf # ARM 32-bit (Tier 3)
 |       |  XMPP, SOCKS5), 6 new scripts, 45 sigs,  |          |
 |       |  multi-probe OS detection, TCP perf      |          |
 +-------+------------------------------------------+----------+
-|   8   |  Advanced: IPv6, SCTP, io_uring backend, |  PLAN    |
-|       |  evasion techniques, multi-NIC, sharding,|          |
-|       |  plugin system (comptime + WASM)         |          |
+|   8a  |  SCTP INIT/COOKIE-ECHO scans, IP proto   |  DONE    |
+|       |  scan, evasion flags (decoys, frag, TTL, |  v0.8.0  |
+|       |  badsum, source port, data length, scan  |          |
+|       |  delay), io_uring connect engine,        |          |
+|       |  comptime plugin system (15 plugins)     |          |
++-------+------------------------------------------+----------+
+|   8b  |  IPv6 dual-stack, idle/zombie scan,      |  PLAN    |
+|       |  multi-NIC, sharding improvements,       |          |
+|       |  MAC spoofing (AF_PACKET L2),            |          |
+|       |  WASM plugin runtime                     |          |
 +=======+==========================================+==========+
 ```
 
