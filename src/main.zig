@@ -19,7 +19,7 @@ const scripts_mod = @import("scripts.zig");
 const proto_scan = @import("proto_scan.zig");
 const sctp_mod = @import("sctp.zig");
 
-const VERSION = "0.8.0";
+const VERSION = "0.8.1";
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
@@ -28,6 +28,11 @@ pub fn main() !void {
         if (status == .leak) std.log.err("memory leak detected", .{});
     }
     const allocator = gpa.allocator();
+
+    if (comptime builtin.os.tag == .linux) {
+        _ = std.os.linux.syscall1(.mlockall, 1 | 2);
+    }
+
     const stderr = std.io.getStdErr().writer();
 
     const config = cli.parse(allocator) catch |err| {
@@ -70,6 +75,9 @@ pub fn main() !void {
     const rate = config.effectiveRate();
     const scan_name = scanTypeName(config.scan_type);
 
+    const retries = config.max_retries;
+    const effective_total = target_space.total_targets * (@as(u64, retries) + 1);
+
     const unit_label: []const u8 = if (config.scan_type == .protocol_scan) "protocols" else "ports";
     try stderr.print("\n  \x1b[1;36mOhmZ {s}\x1b[0m - Network Scanner\n" ++
         "  Scan: {s} | Source: {s} | Rate: {d} pps\n" ++
@@ -83,6 +91,9 @@ pub fn main() !void {
         unit_label,
         target_space.total_targets,
     });
+    if (retries > 0) {
+        try stderr.print("  Retries: {d} (total probes: {d})\n", .{ retries, effective_total });
+    }
     {
         var feat_buf: [128]u8 = undefined;
         var feat_len: usize = 0;
@@ -127,7 +138,7 @@ pub fn main() !void {
     const src_port: u16 = config.source_port orelse (40000 + @as(u16, @truncate(@as(u64, @bitCast(std.time.milliTimestamp())) % 20000)));
     const syn_cookie = cookie_mod.SynCookie.init();
 
-    var scan_stats = stats_mod.ScanStats.init(target_space.total_targets);
+    var scan_stats = stats_mod.ScanStats.init(effective_total);
 
     var bar = progress_mod.ProgressBar.init(&scan_stats, config.verbosity > 0 or config.show_stats);
     try bar.start();
@@ -311,7 +322,7 @@ pub fn main() !void {
         };
         defer tx_engine.deinit();
 
-        const drain_secs = computeDrain(target_space.total_targets, rate);
+        const drain_secs = computeDrain(effective_total, rate);
 
         rx_engine = rx_mod.RxEngine.init(
             allocator,

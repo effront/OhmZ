@@ -86,6 +86,8 @@ pub const TcpTemplate = struct {
     buf: [PACKET_SIZE + MAX_DATA_LENGTH]u8,
     total_len: u16,
     bad_checksum: bool,
+    ip_partial_sum: u32,
+    tcp_partial_sum: u32,
 
     pub fn init(src_ip: u32, src_port: u16) TcpTemplate {
         return initWithFlags(src_ip, src_port, TcpFlags.SYN, null, false, null);
@@ -123,21 +125,45 @@ pub const TcpTemplate = struct {
             rng.random().bytes(buf[PACKET_SIZE .. PACKET_SIZE + pad]);
         }
 
-        return .{ .buf = buf, .total_len = pkt_len, .bad_checksum = bad_checksum };
+        // Pre-compute partial checksums for incremental updates in patch().
+        // All variable fields (dst_ip, dst_port, seq_num, checksums) are 0,
+        // so raw sums capture only the fixed fields' contributions.
+        const ip_partial = sumWords(buf[0..@sizeOf(Ipv4Header)]);
+        const tcp_seg_len = pkt_len - @as(u16, @sizeOf(Ipv4Header));
+        var tcp_partial: u32 = sumWords(buf[12..16]); // pseudo-hdr: src_ip
+        tcp_partial += @as(u32, IPPROTO_TCP);
+        tcp_partial += @as(u32, tcp_seg_len);
+        tcp_partial += sumWords(buf[@sizeOf(Ipv4Header) .. @sizeOf(Ipv4Header) + tcp_seg_len]);
+
+        return .{
+            .buf = buf,
+            .total_len = pkt_len,
+            .bad_checksum = bad_checksum,
+            .ip_partial_sum = ip_partial,
+            .tcp_partial_sum = tcp_partial,
+        };
     }
 
     pub fn patch(self: *TcpTemplate, dst_ip: u32, dst_port: u16, seq: u32) void {
         var ip: *Ipv4Header = @ptrCast(@alignCast(&self.buf[0]));
         ip.dst_ip = toNet(u32, dst_ip);
-        ip.checksum = 0;
-        ip.checksum = ipChecksum(std.mem.asBytes(ip));
-
-        const tcp_len = self.total_len - @sizeOf(Ipv4Header);
         var tcp: *TcpHeader = @ptrCast(@alignCast(&self.buf[@sizeOf(Ipv4Header)]));
         tcp.dst_port = toNet(u16, dst_port);
         tcp.seq_num = toNet(u32, seq);
-        tcp.checksum = 0;
-        tcp.checksum = tcpChecksum(ip, self.buf[@sizeOf(Ipv4Header) .. @sizeOf(Ipv4Header) + tcp_len]);
+
+        // Incremental IP checksum: partial_sum covers all fixed fields,
+        // add only the new dst_ip (buf[16..20]).
+        ip.checksum = foldAndComplement(self.ip_partial_sum + sumWords(self.buf[16..20]));
+
+        // Incremental TCP checksum: partial_sum covers pseudo-header fixed
+        // fields (src_ip, protocol, tcp_len) + fixed TCP segment bytes.
+        // Add: dst_ip for pseudo-header (buf[16..20]),
+        //      dst_port + seq_num which are contiguous (buf[22..28]).
+        tcp.checksum = foldAndComplement(
+            self.tcp_partial_sum +
+                sumWords(self.buf[16..20]) +
+                sumWords(self.buf[22..28]),
+        );
 
         if (self.bad_checksum) {
             tcp.checksum ^= 0xFFFF;
@@ -230,6 +256,25 @@ pub const ProtoProbeTemplate = struct {
         ip.checksum = ipChecksum(std.mem.asBytes(ip));
     }
 };
+
+fn sumWords(data: []const u8) u32 {
+    var sum: u32 = 0;
+    var i: usize = 0;
+    while (i + 1 < data.len) : (i += 2) {
+        sum += @as(u32, data[i]) << 8 | @as(u32, data[i + 1]);
+    }
+    if (i < data.len) {
+        sum += @as(u32, data[i]) << 8;
+    }
+    return sum;
+}
+
+fn foldAndComplement(raw: u32) u16 {
+    var sum = raw;
+    sum = (sum >> 16) + (sum & 0xFFFF);
+    sum += (sum >> 16);
+    return toNet(u16, @intCast(~@as(u16, @intCast(sum & 0xFFFF))));
+}
 
 pub fn ipChecksum(header: []const u8) u16 {
     var sum: u32 = 0;
@@ -392,4 +437,65 @@ test "protocolName returns known names" {
     try std.testing.expectEqualStrings("udp", protocolName(17));
     try std.testing.expectEqualStrings("icmp", protocolName(1));
     try std.testing.expectEqualStrings("unknown", protocolName(254));
+}
+
+test "incremental checksum matches full computation" {
+    const cases = [_]struct { dst_ip: u32, dst_port: u16, seq: u32 }{
+        .{ .dst_ip = 0xC0A80002, .dst_port = 80, .seq = 0xAABBCCDD },
+        .{ .dst_ip = 0x0A000001, .dst_port = 443, .seq = 0x12345678 },
+        .{ .dst_ip = 0xFFFFFFFF, .dst_port = 65535, .seq = 0xFFFFFFFF },
+        .{ .dst_ip = 0x00000001, .dst_port = 1, .seq = 0x00000001 },
+        .{ .dst_ip = 0x08080808, .dst_port = 53, .seq = 0xDEADBEEF },
+    };
+
+    const Helpers = struct {
+        fn verifyChecksums(tmpl: *TcpTemplate) !void {
+            var ip: *Ipv4Header = @ptrCast(@alignCast(&tmpl.buf[0]));
+            const got_ip = ip.checksum;
+            ip.checksum = 0;
+            const want_ip = ipChecksum(std.mem.asBytes(ip));
+            ip.checksum = got_ip;
+            try std.testing.expectEqual(want_ip, got_ip);
+
+            const tcp_len = tmpl.total_len - @sizeOf(Ipv4Header);
+            var tcp: *TcpHeader = @ptrCast(@alignCast(&tmpl.buf[@sizeOf(Ipv4Header)]));
+            const got_tcp = tcp.checksum;
+            tcp.checksum = 0;
+            const want_tcp = tcpChecksum(ip, tmpl.buf[@sizeOf(Ipv4Header) .. @sizeOf(Ipv4Header) + tcp_len]);
+            tcp.checksum = got_tcp;
+            try std.testing.expectEqual(want_tcp, got_tcp);
+        }
+    };
+
+    // Single patch, no data padding
+    for (cases) |tc| {
+        var tmpl = TcpTemplate.init(0xC0A80001, 12345);
+        tmpl.patch(tc.dst_ip, tc.dst_port, tc.seq);
+        try Helpers.verifyChecksums(&tmpl);
+    }
+
+    // Single patch, with data padding
+    for (cases) |tc| {
+        var tmpl = TcpTemplate.initWithFlags(0xC0A80001, 12345, TcpFlags.SYN, null, false, 100);
+        tmpl.patch(tc.dst_ip, tc.dst_port, tc.seq);
+        try Helpers.verifyChecksums(&tmpl);
+    }
+
+    // Multiple sequential patches on same template
+    {
+        var tmpl = TcpTemplate.init(0xC0A80001, 12345);
+        for (cases) |tc| {
+            tmpl.patch(tc.dst_ip, tc.dst_port, tc.seq);
+            try Helpers.verifyChecksums(&tmpl);
+        }
+    }
+
+    // Different flags and TTL
+    {
+        var tmpl = TcpTemplate.initWithFlags(0xAC100164, 54321, TcpFlags.FIN | TcpFlags.PSH | TcpFlags.URG, 128, false, null);
+        tmpl.patch(0x0A0A0A0A, 8080, 0x11223344);
+        try Helpers.verifyChecksums(&tmpl);
+        tmpl.patch(0xC0A80102, 443, 0x55667788);
+        try Helpers.verifyChecksums(&tmpl);
+    }
 }
