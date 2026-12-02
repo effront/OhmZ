@@ -345,6 +345,7 @@ pub fn printUsage(writer: anytype) void {
         \\
         \\PERFORMANCE:
         \\  --rate <pps>    Packets per second
+        \\  --max-retries <n> Retransmit probes N times (default: 2)
         \\  -T0 to -T5     Timing template
         \\
         \\DETECTION:

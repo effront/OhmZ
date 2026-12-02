@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const packet = @import("packet.zig");
 const cookie_mod = @import("cookie.zig");
 const target_mod = @import("target.zig");
@@ -7,6 +8,10 @@ const throttle_mod = @import("throttle.zig");
 const stats_mod = @import("stats.zig");
 const cli = @import("cli.zig");
 const platform = @import("platform.zig");
+
+const linux = if (builtin.os.tag == .linux) std.os.linux else undefined;
+
+const MAX_SENDMMSG_BATCH = 128;
 
 pub const TxEngine = struct {
     sock_fd: std.posix.fd_t,
@@ -21,6 +26,7 @@ pub const TxEngine = struct {
     shard_id: ?u16,
     shard_total: ?u16,
     start_index: u64,
+    max_retries: u8,
 
     scan_type: cli.ScanType,
     config: *const cli.ScanConfig,
@@ -54,6 +60,7 @@ pub const TxEngine = struct {
             .shard_id = shard_id,
             .shard_total = shard_total,
             .start_index = start_index,
+            .max_retries = config.max_retries,
             .scan_type = scan_type,
             .config = config,
         };
@@ -64,25 +71,42 @@ pub const TxEngine = struct {
     }
 
     pub fn run(self: *TxEngine) void {
-        var index: u64 = self.start_index;
+        const use_batch = comptime (builtin.os.tag == .linux) and true;
+        const has_decoys = self.config.decoys.items.len > 0;
+        const has_fragment = self.config.fragment;
+        const has_delay = self.config.scan_delay_ms != null;
 
-        while (index < self.target_space.total_targets) {
+        if (use_batch and !has_decoys and !has_fragment and !has_delay) {
+            self.runBatched();
+        } else {
+            self.runSingle();
+        }
+    }
+
+    fn runSingle(self: *TxEngine) void {
+        var index: u64 = self.start_index;
+        const base_total = self.target_space.total_targets;
+        const effective_total = base_total * (@as(u64, self.max_retries) + 1);
+
+        while (index < effective_total) {
             if (self.stats.isDone()) break;
 
             const batch = self.throttle.nextBatch();
             var sent_this_batch: u64 = 0;
 
             for (0..batch.count) |_| {
-                if (index >= self.target_space.total_targets) break;
+                if (index >= effective_total) break;
+
+                const target_index = index % base_total;
 
                 if (self.shard_total) |total| {
-                    if ((index % @as(u64, total)) != @as(u64, (self.shard_id orelse 1) - 1)) {
+                    if ((target_index % @as(u64, total)) != @as(u64, (self.shard_id orelse 1) - 1)) {
                         index += 1;
                         continue;
                     }
                 }
 
-                const shuffled = self.shuffler.shuffle(index);
+                const shuffled = self.shuffler.shuffle(target_index);
                 const t = self.target_space.targetAt(shuffled);
 
                 const seq = self.cookie.generate(
@@ -120,9 +144,113 @@ pub const TxEngine = struct {
         }
     }
 
+    fn runBatched(self: *TxEngine) void {
+        if (comptime builtin.os.tag != .linux) return;
+
+        const pkt_len = self.tmpl.total_len;
+        var index: u64 = self.start_index;
+        const base_total = self.target_space.total_targets;
+        const effective_total = base_total * (@as(u64, self.max_retries) + 1);
+
+        var pkt_bufs: [MAX_SENDMMSG_BATCH][packet.PACKET_SIZE + packet.MAX_DATA_LENGTH]u8 = undefined;
+        var addrs: [MAX_SENDMMSG_BATCH]std.posix.sockaddr.in = undefined;
+        var iovecs: [MAX_SENDMMSG_BATCH]std.posix.iovec_const = undefined;
+        var msgs: [MAX_SENDMMSG_BATCH]linux.mmsghdr_const = undefined;
+
+        while (index < effective_total) {
+            if (self.stats.isDone()) break;
+
+            const batch = self.throttle.nextBatch();
+            var msg_count: u32 = 0;
+
+            for (0..batch.count) |_| {
+                if (index >= effective_total) break;
+
+                const target_index = index % base_total;
+
+                if (self.shard_total) |total| {
+                    if ((target_index % @as(u64, total)) != @as(u64, (self.shard_id orelse 1) - 1)) {
+                        index += 1;
+                        continue;
+                    }
+                }
+
+                const shuffled = self.shuffler.shuffle(target_index);
+                const t = self.target_space.targetAt(shuffled);
+
+                const seq = self.cookie.generate(
+                    self.src_ip,
+                    self.src_port,
+                    t.ip,
+                    t.port,
+                );
+
+                self.tmpl.patch(t.ip, t.port, seq);
+
+                const idx = msg_count;
+                @memcpy(pkt_bufs[idx][0..pkt_len], self.tmpl.buf[0..pkt_len]);
+
+                addrs[idx] = .{
+                    .family = std.posix.AF.INET,
+                    .port = 0,
+                    .addr = @bitCast(pkt_bufs[idx][16..20].*),
+                };
+
+                iovecs[idx] = .{
+                    .base = &pkt_bufs[idx],
+                    .len = pkt_len,
+                };
+
+                msgs[idx] = .{
+                    .hdr = .{
+                        .name = @ptrCast(&addrs[idx]),
+                        .namelen = @sizeOf(std.posix.sockaddr.in),
+                        .iov = @ptrCast(&iovecs[idx]),
+                        .iovlen = 1,
+                        .control = null,
+                        .controllen = 0,
+                        .flags = 0,
+                    },
+                    .len = 0,
+                };
+
+                msg_count += 1;
+                index += 1;
+
+                if (msg_count >= MAX_SENDMMSG_BATCH) {
+                    self.stats.addSent(flushBatch(self.sock_fd, &msgs, msg_count));
+                    msg_count = 0;
+                }
+            }
+
+            if (msg_count > 0) {
+                self.stats.addSent(flushBatch(self.sock_fd, &msgs, msg_count));
+            }
+
+            if (batch.sleep_ns > 0) {
+                std.time.sleep(batch.sleep_ns);
+            }
+        }
+    }
+
     pub fn currentIndex(self: *const TxEngine) u64 {
         _ = self;
         return 0;
+    }
+
+    fn flushBatch(fd: std.posix.fd_t, msgs: *[MAX_SENDMMSG_BATCH]linux.mmsghdr_const, count: u32) u32 {
+        if (comptime builtin.os.tag != .linux) return 0;
+        if (count == 0) return 0;
+        var total_sent: u32 = 0;
+        while (total_sent < count) {
+            const base: [*]linux.mmsghdr_const = @ptrCast(msgs);
+            const rc = linux.sendmmsg(fd, @ptrCast(base + total_sent), count - total_sent, 0);
+            if (linux.E.init(rc) != .SUCCESS) break;
+            const n: u32 = @intCast(rc);
+            if (n == 0) break;
+            total_sent += n;
+        }
+        return total_sent;
     }
 
     fn sendDecoys(self: *TxEngine, dst_ip: u32, dst_port: u16, seq: u32) void {

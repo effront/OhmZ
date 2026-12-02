@@ -1,10 +1,16 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const packet = @import("packet.zig");
 const cookie_mod = @import("cookie.zig");
 const stats_mod = @import("stats.zig");
 const target_mod = @import("target.zig");
 const cli = @import("cli.zig");
 const platform = @import("platform.zig");
+
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else undefined;
+
+const RECVMMSG_BATCH = 64;
 
 pub const ScanResult = struct {
     ip: u32,
@@ -54,6 +60,14 @@ pub const RxEngine = struct {
     }
 
     pub fn run(self: *RxEngine) void {
+        if (comptime is_linux) {
+            self.runBatch();
+        } else {
+            self.runSingle();
+        }
+    }
+
+    fn runSingle(self: *RxEngine) void {
         var recv_buf: [1540]u8 = undefined;
 
         while (!self.stats.isDone()) {
@@ -76,7 +90,61 @@ pub const RxEngine = struct {
             self.processPacket(recv_buf[0..n]);
         }
 
-        self.drainRemaining(&recv_buf);
+        self.drainSingle(&recv_buf);
+    }
+
+    fn runBatch(self: *RxEngine) void {
+        var bufs: [RECVMMSG_BATCH][1540]u8 = undefined;
+        var iovecs: [RECVMMSG_BATCH]std.posix.iovec = undefined;
+        var msgs: [RECVMMSG_BATCH]linux.mmsghdr = undefined;
+
+        for (0..RECVMMSG_BATCH) |i| {
+            iovecs[i] = .{
+                .base = &bufs[i],
+                .len = 1540,
+            };
+            msgs[i] = .{
+                .hdr = .{
+                    .name = null,
+                    .namelen = 0,
+                    .iov = @ptrCast(&iovecs[i]),
+                    .iovlen = 1,
+                    .control = null,
+                    .controllen = 0,
+                    .flags = 0,
+                },
+                .len = 0,
+            };
+        }
+
+        const min_pkt = @sizeOf(packet.Ipv4Header) + @sizeOf(packet.TcpHeader);
+
+        while (!self.stats.isDone()) {
+            const rc = linux.recvmmsg(
+                self.sock_fd,
+                &msgs,
+                RECVMMSG_BATCH,
+                platform.MSG_DONTWAIT,
+                null,
+            );
+
+            if (linux.E.init(rc) != .SUCCESS) {
+                if (linux.E.init(rc) == .AGAIN) {
+                    std.time.sleep(10_000);
+                }
+                continue;
+            }
+
+            const count: usize = rc;
+            for (0..count) |i| {
+                const n = msgs[i].len;
+                if (n < min_pkt) continue;
+                self.processPacket(bufs[i][0..n]);
+                msgs[i].len = 0;
+            }
+        }
+
+        self.drainBatch(&bufs, &iovecs, &msgs);
     }
 
     fn processPacket(self: *RxEngine, data: []const u8) void {
@@ -156,7 +224,7 @@ pub const RxEngine = struct {
         }
     }
 
-    fn drainRemaining(self: *RxEngine, buf: *[1540]u8) void {
+    fn drainSingle(self: *RxEngine, buf: *[1540]u8) void {
         const deadline = std.time.nanoTimestamp() + @as(i128, self.drain_ns);
         while (std.time.nanoTimestamp() < deadline) {
             const n = std.posix.recvfrom(
@@ -169,6 +237,38 @@ pub const RxEngine = struct {
 
             if (n < @sizeOf(packet.Ipv4Header) + @sizeOf(packet.TcpHeader)) continue;
             self.processPacket(buf[0..n]);
+        }
+    }
+
+    fn drainBatch(
+        self: *RxEngine,
+        bufs: *[RECVMMSG_BATCH][1540]u8,
+        iovecs: *[RECVMMSG_BATCH]std.posix.iovec,
+        msgs: *[RECVMMSG_BATCH]linux.mmsghdr,
+    ) void {
+        _ = iovecs;
+        const min_pkt = @sizeOf(packet.Ipv4Header) + @sizeOf(packet.TcpHeader);
+        const deadline = std.time.nanoTimestamp() + @as(i128, self.drain_ns);
+
+        while (std.time.nanoTimestamp() < deadline) {
+            const rc = linux.recvmmsg(
+                self.sock_fd,
+                msgs,
+                RECVMMSG_BATCH,
+                platform.MSG_DONTWAIT,
+                null,
+            );
+
+            if (linux.E.init(rc) != .SUCCESS) break;
+
+            const count: usize = rc;
+            if (count == 0) break;
+            for (0..count) |i| {
+                const n = msgs[i].len;
+                if (n < min_pkt) continue;
+                self.processPacket(bufs[i][0..n]);
+                msgs[i].len = 0;
+            }
         }
     }
 };
